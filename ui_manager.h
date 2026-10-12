@@ -31,7 +31,7 @@ public:
   void updateBattery(int percent);
   void updateLocation(const String& locationName);
   void updateStatus(const String& status);
-  void setMode(bool trackedMode); // Switch header between "Nearby" and "Tracked"
+  void setMode(bool tracked);     // Switch header between "Nearby" and "Tracked"
   void setPollInterval(int seconds); // Update "scanning every Xs" text
 
 private:
@@ -52,9 +52,12 @@ private:
   lv_obj_t* mainNoPlanes   = nullptr;
   lv_obj_t* mainModeLabel  = nullptr;
   int       pollIntervalSec = 300;
+  bool      trackedMode     = false;
 
   // Helper methods
   lv_obj_t* createScreen();
+  void loadScreen(lv_obj_t* scr);
+  void createEmptyPlaceholder();
   void addTitle(lv_obj_t* parent, const char* text, int y);
   void addCenteredLabel(lv_obj_t* parent, const char* text, int y, const lv_font_t* font = nullptr);
   lv_obj_t* addLabel(lv_obj_t* parent, const char* text, int x, int y, const lv_font_t* font = nullptr);

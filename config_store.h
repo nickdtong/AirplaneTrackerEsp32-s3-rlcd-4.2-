@@ -18,9 +18,9 @@ struct TrackerConfig {
   String tracked_icao24[10];  // Cached ICAO24 hex (e.g. "a5e1b3"), empty if unresolved
   int    tracked_count;
 
-  // OpenSky Network credentials
-  String opensky_user;
-  String opensky_pass;
+  // OpenSky Network API client (OAuth2 client credentials)
+  String opensky_client_id;
+  String opensky_client_secret;
 
   // Poll interval in seconds (default 300 = 5 minutes)
   int    poll_interval_sec;

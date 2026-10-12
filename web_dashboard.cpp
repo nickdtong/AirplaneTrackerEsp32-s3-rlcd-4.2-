@@ -3,8 +3,25 @@
 #include "airplane_api.h"
 #include "battery_monitor.h"
 #include <WiFi.h>
+#include <ArduinoJson.h>
 
 WebDashboard gDashboard;
+
+static void sendJson(WebServer* server, const JsonDocument& doc, int code = 200) {
+  String body;
+  serializeJson(doc, body);
+  server->send(code, "application/json", body);
+}
+
+// Registrations/callsigns: letters, digits and dashes only (e.g. N489AM, G-EZAA)
+static bool isValidFlightId(const String& s) {
+  if (s.length() < 2 || s.length() > 10) return false;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (!isalnum((unsigned char)c) && c != '-') return false;
+  }
+  return true;
+}
 
 // ============================================================
 // Login Page HTML
@@ -124,14 +141,14 @@ td{padding:6px 4px;border-bottom:1px solid #222;color:#e0e0e0}
 
 <div class="card">
   <h2>&#9992; Tracked Flights</h2>
-  <p style="color:#888;font-size:13px;margin-bottom:10px">Track any aircraft worldwide by tail number or callsign. Landing alert plays through speaker!</p>
+  <p style="color:#888;font-size:13px;margin-bottom:10px">Track any aircraft worldwide by tail number. Landing alert plays through speaker!</p>
   <div id="trkMsg" class="msg"></div>
   <div id="trkList"></div>
   <div class="add-row">
-    <input type="text" id="trkInput" placeholder="e.g. N489AM, UAL1234, SWA100" maxlength="10" style="text-transform:uppercase">
+    <input type="text" id="trkInput" placeholder="e.g. N489AM, G-EZAA" maxlength="10" style="text-transform:uppercase">
     <button class="btn-sm" onclick="addFlight()">+ Add</button>
   </div>
-  <p class="hint">Enter tail number (N489AM) or callsign. ICAO24 hex is auto-resolved via hexdb.io for worldwide tracking. Click &#9888; to retry lookup.</p>
+  <p class="hint">Enter a tail number (registration). Its ICAO24 hex is looked up via hexdb.io for worldwide tracking. Flight numbers like UAL1234 can't be tracked this way: a different aircraft flies them each day. Click &#9888; to retry lookup.</p>
 </div>
 
 <div class="card">
@@ -153,19 +170,21 @@ td{padding:6px 4px;border-bottom:1px solid #222;color:#e0e0e0}
     <div><label>Update Interval (seconds)</label><input type="number" id="cfgPoll" value="300" min="10" max="3600"></div>
   </div>
   <div class="section">
-    <h2 style="font-size:12px;margin-bottom:8px">OpenSky Credentials (optional)</h2>
-    <p class="hint" style="margin-bottom:8px">Free account at <a href="https://opensky-network.org" target="_blank" style="color:#4a9eff">opensky-network.org</a> &mdash; ~400 req/day vs ~10.</p>
+    <h2 style="font-size:12px;margin-bottom:8px">OpenSky API Client (optional)</h2>
+    <p class="hint" style="margin-bottom:8px">Create an API client on your <a href="https://opensky-network.org" target="_blank" style="color:#4a9eff">opensky-network.org</a> account page &mdash; 4,000 API credits/day vs 400 anonymous (one poll uses 1 credit, so anonymous needs an interval of 216s or more).</p>
     <div class="row2">
-      <div><label>Username</label><input type="text" id="cfgOskyUser" placeholder="OpenSky username"></div>
-      <div><label>Password</label><input type="password" id="cfgOskyPass" placeholder="OpenSky password"></div>
+      <div><label>Client ID</label><input type="text" id="cfgOskyId" placeholder="client_id"></div>
+      <div><label>Client Secret</label><input type="password" id="cfgOskySecret" placeholder="client_secret"></div>
     </div>
+    <p class="hint" id="oskyStatus"></p>
   </div>
   <div class="section">
     <h2 style="font-size:12px;margin-bottom:8px">Dashboard Password (optional)</h2>
-    <p class="hint" style="margin-bottom:8px">Protect this dashboard. Leave blank to remove.</p>
+    <p class="hint" style="margin-bottom:8px">Protect this dashboard. Leave blank to keep the current setting.</p>
     <label>Dashboard Password</label>
-    <input type="password" id="cfgDashPass" placeholder="Leave blank to keep/disable">
+    <input type="password" id="cfgDashPass" placeholder="New password">
     <p class="hint" id="passStatus"></p>
+    <label id="clearPassRow" style="display:none"><input type="checkbox" id="cfgClearPass"> Remove password</label>
   </div>
   <div style="margin-top:16px;text-align:right"><button onclick="saveConfig()">Save Settings</button></div>
 </div>
@@ -180,25 +199,41 @@ td{padding:6px 4px;border-bottom:1px solid #222;color:#e0e0e0}
 
 <script>
 var trackedFlights=[];
-function loadConfig(){
-  fetch('/api/config').then(r=>r.json()).then(d=>{
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return '&#'+c.charCodeAt(0)+';';});}
+// fetch + JSON; a 401 means the session expired (e.g. device rebooted)
+function api(url,opts){
+  return fetch(url,opts).then(function(r){
+    if(r.status===401){location='/login';return new Promise(function(){});}
+    return r.json();
+  });
+}
+function post(url,body){
+  return api(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body});
+}
+// Status refreshes every 10s; the settings form is only filled on load/save
+// so the auto-refresh doesn't wipe out edits in progress.
+function loadConfig(fillForm){
+  api('/api/config').then(d=>{
     document.getElementById('sWifi').textContent=d.ssid||'-';
     document.getElementById('sIP').textContent=d.ip||'-';
     document.getElementById('sHost').textContent=d.hostname+'.local';
     document.getElementById('sLoc').textContent=d.address||'Auto-detected';
     document.getElementById('sCoords').textContent=d.lat.toFixed(4)+', '+d.lon.toFixed(4);
     document.getElementById('sBatt').textContent=d.battery>=0?d.battery+'%':'N/A';
+    document.getElementById('sMode').textContent=d.mode||'Nearby';
+    document.getElementById('sPoll').textContent=(d.poll_sec||300)+'s';
+    document.getElementById('passStatus').textContent=d.has_pass?'Password is set':'No password set';
+    document.getElementById('clearPassRow').style.display=d.has_pass?'block':'none';
+    document.getElementById('oskyStatus').textContent=d.has_osky_secret?'Client secret is saved':'';
+    if(!fillForm)return;
     document.getElementById('cfgAddr').value=d.address||'';
     document.getElementById('cfgRadius').value=d.radius;
     document.getElementById('cfgPoll').value=d.poll_sec||300;
-    document.getElementById('sMode').textContent=d.mode||'Nearby';
-    document.getElementById('sPoll').textContent=(d.poll_sec||300)+'s';
-    document.getElementById('cfgOskyUser').value=d.osky_user||'';
-    document.getElementById('passStatus').textContent=d.has_pass?'Password is set':'No password set';
+    document.getElementById('cfgOskyId').value=d.osky_id||'';
   });
 }
 function loadTracked(){
-  fetch('/api/tracked').then(r=>r.json()).then(d=>{
+  api('/api/tracked').then(d=>{
     trackedFlights=d.flights||[];
     renderTracked();
   });
@@ -211,9 +246,9 @@ function renderTracked(){
   }
   var h='';
   trackedFlights.forEach(function(f,i){
-    h+='<span class="chip">'+f.callsign;
+    h+='<span class="chip">'+esc(f.callsign);
     if(f.icao24){
-      h+='<span class="hex">['+f.icao24+']</span>';
+      h+='<span class="hex">['+esc(f.icao24)+']</span>';
     } else {
       h+='<span class="pending" onclick="retryLookup('+i+')" title="Click to retry ICAO24 lookup">&#9888;</span>';
     }
@@ -228,29 +263,23 @@ function addFlight(){
   if(trackedFlights.length>=10){showTrkMsg('Maximum 10 flights',true);return;}
   for(var i=0;i<trackedFlights.length;i++){if(trackedFlights[i].callsign===cs){showTrkMsg('Already tracking '+cs,true);return;}}
   showTrkMsg('Adding '+cs+' (looking up ICAO24)...',false);
-  fetch('/api/tracked',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
-    body:'action=add&callsign='+encodeURIComponent(cs)
-  }).then(r=>r.json()).then(d=>{
+  post('/api/tracked','action=add&callsign='+encodeURIComponent(cs)).then(d=>{
     if(d.ok){
       inp.value='';
       loadTracked();
       if(d.icao24) showTrkMsg('Tracking '+cs+' ['+d.icao24+']',false);
-      else showTrkMsg('Tracking '+cs+' (ICAO24 not found - limited tracking)',true);
+      else showTrkMsg('Added '+cs+', but its ICAO24 was not found - it cannot be tracked until resolved',true);
     } else showTrkMsg(d.error||'Error',true);
   });
 }
 function removeFlight(idx){
   var cs=trackedFlights[idx].callsign;
-  fetch('/api/tracked',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
-    body:'action=remove&callsign='+encodeURIComponent(cs)
-  }).then(r=>r.json()).then(d=>{if(d.ok){loadTracked();showTrkMsg('Removed '+cs,false);}});
+  post('/api/tracked','action=remove&callsign='+encodeURIComponent(cs)).then(d=>{if(d.ok){loadTracked();showTrkMsg('Removed '+cs,false);}});
 }
 function retryLookup(idx){
   var cs=trackedFlights[idx].callsign;
   showTrkMsg('Retrying lookup for '+cs+'...',false);
-  fetch('/api/tracked',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
-    body:'action=resolve&callsign='+encodeURIComponent(cs)
-  }).then(r=>r.json()).then(d=>{
+  post('/api/tracked','action=resolve&callsign='+encodeURIComponent(cs)).then(d=>{
     loadTracked();
     if(d.icao24) showTrkMsg(cs+' resolved: '+d.icao24,false);
     else showTrkMsg('Could not resolve '+cs,true);
@@ -262,7 +291,7 @@ function showTrkMsg(msg,isErr){
   setTimeout(function(){m.style.display='none';m.className='msg';},4000);
 }
 function loadAircraft(){
-  fetch('/api/aircraft').then(r=>r.json()).then(d=>{
+  api('/api/aircraft').then(d=>{
     document.getElementById('sCount').textContent=d.length;
     var h='';
     if(!d.length){
@@ -270,7 +299,7 @@ function loadAircraft(){
     } else {
       d.forEach(a=>{
         var g=a.on_ground?' (GND)':'';
-        h+='<tr><td><b>'+a.callsign+'</b>'+g+'</td><td>'+a.alt_ft+'ft</td><td>'+a.speed_kt+'kt</td><td>'+a.dist_mi+'mi</td><td>'+a.dir+'</td><td>'+a.country+'</td></tr>';
+        h+='<tr><td><b>'+esc(a.callsign)+'</b>'+g+'</td><td>'+a.alt_ft+'ft</td><td>'+a.speed_kt+'kt</td><td>'+esc(a.dist_mi)+'mi</td><td>'+esc(a.dir)+'</td><td>'+esc(a.country)+'</td></tr>';
       });
     }
     document.getElementById('aList').innerHTML=h;
@@ -280,26 +309,29 @@ function saveConfig(){
   var b='address='+encodeURIComponent(document.getElementById('cfgAddr').value);
   b+='&radius='+document.getElementById('cfgRadius').value;
   b+='&poll_sec='+document.getElementById('cfgPoll').value;
-  b+='&osky_user='+encodeURIComponent(document.getElementById('cfgOskyUser').value);
-  var op=document.getElementById('cfgOskyPass').value;if(op)b+='&osky_pass='+encodeURIComponent(op);
-  b+='&dash_pass='+encodeURIComponent(document.getElementById('cfgDashPass').value);
-  fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b
-  }).then(r=>r.json()).then(d=>{
+  b+='&osky_id='+encodeURIComponent(document.getElementById('cfgOskyId').value);
+  var os=document.getElementById('cfgOskySecret').value;if(os)b+='&osky_secret='+encodeURIComponent(os);
+  var dp=document.getElementById('cfgDashPass').value;if(dp)b+='&dash_pass='+encodeURIComponent(dp);
+  if(document.getElementById('cfgClearPass').checked)b+='&dash_pass_clear=1';
+  post('/api/config',b).then(d=>{
     var m=document.getElementById('saveMsg');
     m.className='msg '+(d.ok?'ok':'err');m.textContent=d.ok?'Settings saved!'+(d.geocoded?' Location updated.':''):'Error';
     setTimeout(()=>{m.style.display='none';m.className='msg';},3000);
-    document.getElementById('cfgDashPass').value='';loadConfig();
+    document.getElementById('cfgDashPass').value='';
+    document.getElementById('cfgOskySecret').value='';
+    document.getElementById('cfgClearPass').checked=false;
+    loadConfig(true);
   });
 }
 function refreshNow(){
-  fetch('/api/refresh',{method:'POST'}).then(r=>r.json()).then(d=>{
-    if(d.ok){document.getElementById('status').textContent='Refresh requested!';setTimeout(()=>{loadAircraft();loadConfig();},3000);}
+  api('/api/refresh',{method:'POST'}).then(d=>{
+    if(d.ok){document.getElementById('status').textContent='Refresh requested!';setTimeout(()=>{loadAircraft();loadConfig(false);},3000);}
   });
 }
 function resetDevice(){fetch('/api/reset',{method:'POST'}).then(()=>alert('Resetting...'));}
 document.getElementById('trkInput').addEventListener('keydown',function(e){if(e.key==='Enter')addFlight();});
-loadConfig();loadTracked();loadAircraft();
-setInterval(()=>{loadConfig();loadAircraft();},10000);
+loadConfig(true);loadTracked();loadAircraft();
+setInterval(()=>{loadConfig(false);loadAircraft();},10000);
 </script>
 </body>
 </html>
@@ -333,6 +365,7 @@ bool WebDashboard::checkAuth() {
 // Begin
 // ============================================================
 void WebDashboard::begin() {
+  if (server) return;
   resolveHostname();
   gConfig.config.hostname = hostname;
   gConfig.save();
@@ -348,6 +381,14 @@ void WebDashboard::begin() {
   setupRoutes();
   server->begin();
   Serial.printf("[Dashboard] http://%s.local/\n", hostname.c_str());
+}
+
+void WebDashboard::end() {
+  if (!server) return;
+  server->stop();
+  delete server;
+  server = nullptr;
+  MDNS.end();
 }
 
 void WebDashboard::handleClient() { if (server) server->handleClient(); }
@@ -388,24 +429,28 @@ void WebDashboard::handleDashboard() {
 
 void WebDashboard::handleGetConfig() {
   if (!checkAuth()) { server->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
-  char buf[640];
-  snprintf(buf, sizeof(buf),
-    "{\"ssid\":\"%s\",\"ip\":\"%s\",\"hostname\":\"%s\","
-    "\"address\":\"%s\",\"lat\":%.6f,\"lon\":%.6f,"
-    "\"radius\":%.0f,\"battery\":%d,\"mode\":\"%s\","
-    "\"poll_sec\":%d,\"osky_user\":\"%s\",\"has_pass\":%s}",
-    WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), hostname.c_str(),
-    gConfig.config.address.c_str(), gConfig.config.latitude, gConfig.config.longitude,
-    gConfig.config.radius_miles, gBattery.getPercent(), currentModeName.c_str(),
-    gConfig.config.poll_interval_sec, gConfig.config.opensky_user.c_str(),
-    gConfig.config.dashboard_pass.isEmpty() ? "false" : "true");
-  server->send(200, "application/json", buf);
+  JsonDocument doc;
+  doc["ssid"]     = WiFi.SSID();
+  doc["ip"]       = WiFi.localIP().toString();
+  doc["hostname"] = hostname;
+  doc["address"]  = gConfig.config.address;
+  doc["lat"]      = gConfig.config.latitude;
+  doc["lon"]      = gConfig.config.longitude;
+  doc["radius"]   = gConfig.config.radius_miles;
+  doc["battery"]  = gBattery.getPercent();
+  doc["mode"]     = currentModeName;
+  doc["poll_sec"] = gConfig.config.poll_interval_sec;
+  doc["osky_id"]  = gConfig.config.opensky_client_id;
+  doc["has_osky_secret"] = !gConfig.config.opensky_client_secret.isEmpty();
+  doc["has_pass"] = !gConfig.config.dashboard_pass.isEmpty();
+  sendJson(server, doc);
 }
 
 void WebDashboard::handleSetConfig() {
   if (!checkAuth()) { server->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
 
   String addr = server->arg("address");
+  addr.trim();
   String radius = server->arg("radius");
   String pollSec = server->arg("poll_sec");
   bool geocoded = false;
@@ -413,19 +458,25 @@ void WebDashboard::handleSetConfig() {
   if (!radius.isEmpty()) { float r = radius.toFloat(); if (r >= 1 && r <= 100) gConfig.config.radius_miles = r; }
   if (!pollSec.isEmpty()) { int p = pollSec.toInt(); if (p >= 10 && p <= 3600) gConfig.config.poll_interval_sec = p; }
 
-  if (server->hasArg("osky_user")) gConfig.config.opensky_user = server->arg("osky_user");
-  if (server->hasArg("osky_pass") && !server->arg("osky_pass").isEmpty()) gConfig.config.opensky_pass = server->arg("osky_pass");
-  gAirplanes.setAuth(gConfig.config.opensky_user, gConfig.config.opensky_pass);
+  if (server->hasArg("osky_id")) {
+    String id = server->arg("osky_id");
+    id.trim();
+    gConfig.config.opensky_client_id = id;
+    if (id.isEmpty()) gConfig.config.opensky_client_secret = "";
+  }
+  if (server->hasArg("osky_secret") && !server->arg("osky_secret").isEmpty()) {
+    gConfig.config.opensky_client_secret = server->arg("osky_secret");
+  }
+  gAirplanes.setAuth(gConfig.config.opensky_client_id, gConfig.config.opensky_client_secret);
 
-  if (server->hasArg("dash_pass")) {
-    String dp = server->arg("dash_pass");
-    if (dp.isEmpty()) {
-      gConfig.config.dashboard_pass = "";
-    } else {
-      gConfig.config.dashboard_pass = dp;
-      sessionToken = String(esp_random(), HEX) + String(esp_random(), HEX);
-      server->sendHeader("Set-Cookie", "session=" + sessionToken + "; Path=/; HttpOnly");
-    }
+  // A blank password field means "keep the current password";
+  // removing it takes an explicit dash_pass_clear=1.
+  if (server->arg("dash_pass_clear") == "1") {
+    gConfig.config.dashboard_pass = "";
+  } else if (!server->arg("dash_pass").isEmpty()) {
+    gConfig.config.dashboard_pass = server->arg("dash_pass");
+    sessionToken = String(esp_random(), HEX) + String(esp_random(), HEX);
+    server->sendHeader("Set-Cookie", "session=" + sessionToken + "; Path=/; HttpOnly");
   }
 
   if (addr != gConfig.config.address) {
@@ -435,32 +486,38 @@ void WebDashboard::handleSetConfig() {
       if (gAirplanes.geocodeAddress(addr, lat, lon)) {
         gConfig.config.latitude = lat; gConfig.config.longitude = lon;
         gConfig.config.location_set = true; geocoded = true;
+        locationChanged = true;
       }
     }
   }
 
   gConfig.save();
-  server->send(200, "application/json", "{\"ok\":true,\"geocoded\":" + String(geocoded ? "true" : "false") + "}");
+  settingsChanged = true;
+
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["geocoded"] = geocoded;
+  sendJson(server, doc);
 }
 
 void WebDashboard::handleGetAircraft() {
   if (!checkAuth()) { server->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
-  String json = "[";
-  for (int i = 0; i < (int)gAirplanes.aircraft.size(); i++) {
-    if (i > 0) json += ",";
-    const AircraftInfo& a = gAirplanes.aircraft[i];
-    char buf[256];
-    snprintf(buf, sizeof(buf),
-      "{\"callsign\":\"%s\",\"alt_ft\":%d,\"speed_kt\":%d,"
-      "\"dist_mi\":\"%.1f\",\"dir\":\"%s\",\"country\":\"%s\","
-      "\"heading\":%.0f,\"lat\":%.4f,\"lon\":%.4f,\"on_ground\":%s}",
-      a.callsign.c_str(), (int)(a.altitude_m * 3.28084f), (int)(a.velocity_ms * 1.94384f),
-      a.distance_miles, a.direction.c_str(), a.origin_country.c_str(),
-      a.heading, a.latitude, a.longitude, a.on_ground ? "true" : "false");
-    json += buf;
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
+  for (const AircraftInfo& a : gAirplanes.aircraft) {
+    JsonObject o = arr.add<JsonObject>();
+    o["callsign"]  = a.callsign;
+    o["alt_ft"]    = (int)(a.altitude_m * 3.28084f);
+    o["speed_kt"]  = (int)(a.velocity_ms * 1.94384f);
+    o["dist_mi"]   = String(a.distance_miles, 1);
+    o["dir"]       = a.direction;
+    o["country"]   = a.origin_country;
+    o["heading"]   = (int)a.heading;
+    o["lat"]       = a.latitude;
+    o["lon"]       = a.longitude;
+    o["on_ground"] = a.on_ground;
   }
-  json += "]";
-  server->send(200, "application/json", json);
+  sendJson(server, doc);
 }
 
 // ============================================================
@@ -471,14 +528,14 @@ void WebDashboard::handleGetTracked() {
   if (!checkAuth()) { server->send(401, "application/json", "{\"error\":\"Unauthorized\"}"); return; }
 
   // Return callsigns AND their cached ICAO24 hex codes
-  String json = "{\"flights\":[";
+  JsonDocument doc;
+  JsonArray flights = doc["flights"].to<JsonArray>();
   for (int i = 0; i < gConfig.config.tracked_count; i++) {
-    if (i > 0) json += ",";
-    json += "{\"callsign\":\"" + gConfig.config.tracked_flights[i] + "\","
-            "\"icao24\":\"" + gConfig.config.tracked_icao24[i] + "\"}";
+    JsonObject f = flights.add<JsonObject>();
+    f["callsign"] = gConfig.config.tracked_flights[i];
+    f["icao24"]   = gConfig.config.tracked_icao24[i];
   }
-  json += "]}";
-  server->send(200, "application/json", json);
+  sendJson(server, doc);
 }
 
 void WebDashboard::handleSetTracked() {
@@ -489,8 +546,8 @@ void WebDashboard::handleSetTracked() {
   callsign.trim();
   callsign.toUpperCase();
 
-  if (callsign.isEmpty()) {
-    server->send(200, "application/json", "{\"ok\":false,\"error\":\"Empty callsign\"}");
+  if (!isValidFlightId(callsign)) {
+    server->send(200, "application/json", "{\"ok\":false,\"error\":\"Use letters, digits and dashes (2-10 chars)\"}");
     return;
   }
 

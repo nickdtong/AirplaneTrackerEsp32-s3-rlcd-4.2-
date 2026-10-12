@@ -23,16 +23,14 @@ void BatteryMonitor::update() {
     return;
   }
 
-  // Average multiple readings to reduce noise
+  // Average multiple readings to reduce noise. analogReadMilliVolts()
+  // applies the chip's factory ADC calibration, which is much more
+  // accurate than scaling the raw 0-4095 reading linearly.
   uint32_t sum = 0;
   for (int i = 0; i < 16; i++) {
-    sum += analogRead(BATTERY_ADC_PIN);
+    sum += analogReadMilliVolts(BATTERY_ADC_PIN);
   }
-  uint32_t raw = sum / 16;
-
-  // Convert to millivolts
-  // ESP32-S3 ADC with 11dB attenuation: ~0-3100mV range for 0-4095
-  float adc_mv = (raw / 4095.0f) * 3100.0f;
+  float adc_mv = sum / 16.0f;
   float batt_mv = adc_mv * BATTERY_DIVIDER;
   voltage = batt_mv / 1000.0f;
 

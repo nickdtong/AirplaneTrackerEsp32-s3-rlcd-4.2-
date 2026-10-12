@@ -23,8 +23,10 @@ void ConfigStore::load() {
     config.tracked_icao24[i]  = prefs.getString(("hex" + String(i)).c_str(), "");
   }
 
-  config.opensky_user = prefs.getString("osky_user", "");
-  config.opensky_pass = prefs.getString("osky_pass", "");
+  // New keys: the old "osky_user"/"osky_pass" held a username/password,
+  // which OpenSky no longer accepts.
+  config.opensky_client_id     = prefs.getString("osky_id", "");
+  config.opensky_client_secret = prefs.getString("osky_secret", "");
 
   config.poll_interval_sec = prefs.getInt("poll_sec", 300);
   if (config.poll_interval_sec < 10) config.poll_interval_sec = 10;
@@ -48,8 +50,8 @@ void ConfigStore::save() {
     prefs.putString(("hex" + String(i)).c_str(), config.tracked_icao24[i]);
   }
 
-  prefs.putString("osky_user", config.opensky_user);
-  prefs.putString("osky_pass", config.opensky_pass);
+  prefs.putString("osky_id", config.opensky_client_id);
+  prefs.putString("osky_secret", config.opensky_client_secret);
   prefs.putInt("poll_sec", config.poll_interval_sec);
   prefs.putString("dash_pass", config.dashboard_pass);
 }

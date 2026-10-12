@@ -7,11 +7,14 @@
 class WebDashboard {
 public:
   void begin();
+  void end();
   void handleClient();
   String getHostname();
 
   String currentModeName = "Nearby";
   volatile bool refreshRequested = false;
+  volatile bool settingsChanged  = false;  // Poll interval/radius/address changed
+  volatile bool locationChanged  = false;  // Address was geocoded to new coordinates
 
 private:
   WebServer* server = nullptr;

@@ -82,6 +82,19 @@ lv_obj_t* UIManager::createScreen() {
   return scr;
 }
 
+// Load a screen and delete the previous one. Screens are rebuilt every
+// time they're shown, so keeping old ones would leak LVGL memory each
+// time the device goes through setup/reconnect.
+void UIManager::loadScreen(lv_obj_t* scr) {
+  if (scrMain && scr != scrMain && lv_screen_active() == scrMain) {
+    // Main screen is about to be deleted; drop pointers to its widgets
+    scrMain = nullptr;
+    mainBattLabel = mainBattIcon = mainLocLabel = mainStatusLabel = nullptr;
+    mainListContainer = mainCountLabel = mainNoPlanes = mainModeLabel = nullptr;
+  }
+  lv_screen_load_anim(scr, LV_SCR_LOAD_ANIM_NONE, 0, 0, true);
+}
+
 // Legacy helpers kept for interface compatibility
 void UIManager::addTitle(lv_obj_t* parent, const char* text, int y) {
   make_label_centered(parent, text, y, &lv_font_montserrat_16);
@@ -131,7 +144,7 @@ void UIManager::showSetupScreen(const String& apName) {
 
   make_label_centered(scrSetup, "http://192.168.4.1", 245, &lv_font_montserrat_14);
 
-  lv_screen_load(scrSetup);
+  loadScreen(scrSetup);
 }
 
 // ============================================================
@@ -147,7 +160,7 @@ void UIManager::showConnectingScreen(const String& ssid) {
   make_label_centered(scrConnecting, buf, 120, &lv_font_montserrat_16);
   make_label_centered(scrConnecting, "Please wait", 180, &lv_font_montserrat_14);
 
-  lv_screen_load(scrConnecting);
+  loadScreen(scrConnecting);
 }
 
 // ============================================================
@@ -164,7 +177,7 @@ void UIManager::showConnectedScreen(const String& ip) {
   make_label_centered(scrConnected, buf, 145, &lv_font_montserrat_14);
   make_label_centered(scrConnected, "Starting tracker...", 185, &lv_font_montserrat_14);
 
-  lv_screen_load(scrConnected);
+  loadScreen(scrConnected);
 }
 
 // ============================================================
@@ -177,7 +190,7 @@ void UIManager::showLocatingScreen() {
   make_label_centered(scrLocating, "Detecting Location...", 130, &lv_font_montserrat_16);
   make_label_centered(scrLocating, "Using IP geolocation", 165, &lv_font_montserrat_14);
 
-  lv_screen_load(scrLocating);
+  loadScreen(scrLocating);
 }
 
 // ============================================================
@@ -231,12 +244,19 @@ void UIManager::showMainScreen() {
   lv_obj_set_pos(mainModeLabel, 4, 34);
 
   // === Location + status (y=34) ===
+  // Fixed widths with "..." truncation so a long address or error
+  // message can't run into the other label.
   mainLocLabel = make_label(scrMain, "Detecting...", 80, 34, &lv_font_montserrat_14);
+  lv_obj_set_width(mainLocLabel, 150);
+  lv_label_set_long_mode(mainLocLabel, LV_LABEL_LONG_DOT);
 
   mainStatusLabel = lv_label_create(scrMain);
   lv_label_set_text(mainStatusLabel, "Scanning...");
   lv_obj_set_style_text_color(mainStatusLabel, lv_color_make(0x50, 0x50, 0x50), 0);
   lv_obj_set_style_text_font(mainStatusLabel, &lv_font_montserrat_14, 0);
+  lv_obj_set_width(mainStatusLabel, 160);
+  lv_obj_set_style_text_align(mainStatusLabel, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_label_set_long_mode(mainStatusLabel, LV_LABEL_LONG_DOT);
   lv_obj_align(mainStatusLabel, LV_ALIGN_TOP_RIGHT, -6, 34);
 
   // === Divider (y=54) ===
@@ -280,12 +300,19 @@ void UIManager::showMainScreen() {
   lv_obj_set_scroll_dir(mainListContainer, LV_DIR_VER);
 
   // Placeholder
+  createEmptyPlaceholder();
+
+  loadScreen(scrMain);
+}
+
+void UIManager::createEmptyPlaceholder() {
   mainNoPlanes = lv_label_create(mainListContainer);
+  const char* what = trackedMode ? "No tracked aircraft airborne" : "No aircraft within range";
   char noBuf[80];
   if (pollIntervalSec >= 60) {
-    snprintf(noBuf, sizeof(noBuf), "No aircraft within range\n\nUpdating every %dm...", pollIntervalSec / 60);
+    snprintf(noBuf, sizeof(noBuf), "%s\n\nUpdating every %dm...", what, pollIntervalSec / 60);
   } else {
-    snprintf(noBuf, sizeof(noBuf), "No aircraft within range\n\nUpdating every %ds...", pollIntervalSec);
+    snprintf(noBuf, sizeof(noBuf), "%s\n\nUpdating every %ds...", what, pollIntervalSec);
   }
   lv_label_set_text(mainNoPlanes, noBuf);
   lv_obj_set_style_text_color(mainNoPlanes, lv_color_black(), 0);
@@ -293,8 +320,6 @@ void UIManager::showMainScreen() {
   lv_obj_set_style_text_align(mainNoPlanes, LV_TEXT_ALIGN_CENTER, 0);
   lv_obj_set_width(mainNoPlanes, 380);
   lv_obj_set_style_pad_top(mainNoPlanes, 40, 0);
-
-  lv_screen_load(scrMain);
 }
 
 // ============================================================
@@ -306,19 +331,7 @@ void UIManager::updateAircraft(const std::vector<AircraftInfo>& planes) {
   lv_obj_clean(mainListContainer);
 
   if (planes.empty()) {
-    mainNoPlanes = lv_label_create(mainListContainer);
-    char noBuf[80];
-    if (pollIntervalSec >= 60) {
-      snprintf(noBuf, sizeof(noBuf), "No aircraft within range\n\nUpdating every %dm...", pollIntervalSec / 60);
-    } else {
-      snprintf(noBuf, sizeof(noBuf), "No aircraft within range\n\nUpdating every %ds...", pollIntervalSec);
-    }
-    lv_label_set_text(mainNoPlanes, noBuf);
-    lv_obj_set_style_text_color(mainNoPlanes, lv_color_black(), 0);
-    lv_obj_set_style_text_font(mainNoPlanes, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_align(mainNoPlanes, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_width(mainNoPlanes, 380);
-    lv_obj_set_style_pad_top(mainNoPlanes, 40, 0);
+    createEmptyPlaceholder();
   } else {
     for (int i = 0; i < (int)planes.size() && i < 20; i++) {
       createAircraftEntry(mainListContainer, planes[i], i);
@@ -327,7 +340,8 @@ void UIManager::updateAircraft(const std::vector<AircraftInfo>& planes) {
 
   if (mainCountLabel) {
     char buf[40];
-    snprintf(buf, sizeof(buf), "%d aircraft nearby", (int)planes.size());
+    snprintf(buf, sizeof(buf), trackedMode ? "%d tracked aircraft" : "%d aircraft nearby",
+      (int)planes.size());
     lv_label_set_text(mainCountLabel, buf);
   }
 }
@@ -427,9 +441,10 @@ void UIManager::updateStatus(const String& status) {
   lv_label_set_text(mainStatusLabel, status.c_str());
 }
 
-void UIManager::setMode(bool trackedMode) {
+void UIManager::setMode(bool tracked) {
+  trackedMode = tracked;
   if (!mainModeLabel) return;
-  if (trackedMode) {
+  if (tracked) {
     lv_label_set_text(mainModeLabel, "TRACKED");
   } else {
     lv_label_set_text(mainModeLabel, "NEARBY");

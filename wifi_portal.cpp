@@ -1,5 +1,6 @@
 #include "wifi_portal.h"
 #include "config_store.h"
+#include <ArduinoJson.h>
 
 WiFiPortal gPortal;
 
@@ -77,19 +78,22 @@ button:disabled{background:#333;color:#666;cursor:not-allowed}
 </div>
 
 <script>
-var selSSID='';
+var selSSID='',nets=[];
+// SSIDs come from anyone broadcasting nearby, so never insert them as raw HTML
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return '&#'+c.charCodeAt(0)+';';});}
 function scan(){
   document.getElementById('nets').innerHTML='<div class="status"><div class="spinner"></div>Scanning...</div>';
   fetch('/scan').then(r=>r.json()).then(d=>{
     var h='';
-    d.forEach(n=>{
+    nets=d;
+    d.forEach((n,idx)=>{
       var b=n.rssi>-50?4:n.rssi>-65?3:n.rssi>-80?2:1;
       var bars='<div class="bars">';
       for(var i=1;i<=4;i++) bars+='<span class="'+(i<=b?'on':'')+'"></span>';
       bars+='</div>';
       var lock=n.enc?'&#128274;':'';
-      h+='<div class="net" onclick="pick(this,\''+n.ssid.replace(/'/g,"\\'")+'\')">';
-      h+='<span class="name">'+n.ssid+'</span>';
+      h+='<div class="net" onclick="pick(this,'+idx+')">';
+      h+='<span class="name">'+esc(n.ssid)+'</span>';
       h+='<span class="rssi">'+n.rssi+'dBm</span>'+bars;
       h+='<span class="lock">'+lock+'</span></div>';
     });
@@ -99,7 +103,8 @@ function scan(){
     document.getElementById('nets').innerHTML='<div class="status err">Scan failed</div>';
   });
 }
-function pick(el,ssid){
+function pick(el,idx){
+  var ssid=nets[idx].ssid;
   document.querySelectorAll('.net').forEach(n=>n.classList.remove('sel'));
   el.classList.add('sel');
   selSSID=ssid;
@@ -115,16 +120,16 @@ function connect(){
   document.getElementById('btn').textContent='Connecting...';
   document.getElementById('statusBox').style.display='block';
   document.getElementById('statusMsg').className='status';
-  document.getElementById('statusMsg').innerHTML='<div class="spinner"></div>Connecting to '+selSSID+'...';
+  document.getElementById('statusMsg').innerHTML='<div class="spinner"></div>Connecting to '+esc(selSSID)+'...';
   fetch('/connect',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
     body:'ssid='+encodeURIComponent(selSSID)+'&pass='+encodeURIComponent(pass)+'&addr='+encodeURIComponent(addr)
   }).then(r=>r.json()).then(d=>{
     if(d.ok){
       document.getElementById('statusMsg').className='status ok';
-      document.getElementById('statusMsg').innerHTML='&#10003; Connected! IP: '+d.ip+'<br><br>Device will restart in 3 seconds...';
+      document.getElementById('statusMsg').innerHTML='&#10003; Connected! IP: '+esc(d.ip)+'<br><br>The tracker is starting. You can reconnect your phone to your normal WiFi.';
     } else {
       document.getElementById('statusMsg').className='status err';
-      document.getElementById('statusMsg').innerHTML='&#10007; '+d.error;
+      document.getElementById('statusMsg').innerHTML='&#10007; '+esc(d.error);
       document.getElementById('btn').disabled=false;
       document.getElementById('btn').textContent='Connect';
     }
@@ -294,7 +299,6 @@ void WiFiPortal::handleNotFound() {
 
 String WiFiPortal::scanNetworksJSON() {
   int n = WiFi.scanNetworks();
-  String json = "[";
 
   // Deduplicate SSIDs, keep strongest signal
   struct NetInfo { String ssid; int rssi; bool enc; };
@@ -335,17 +339,18 @@ String WiFiPortal::scanNetworksJSON() {
     }
   }
 
+  // Serialize with ArduinoJson so quotes, backslashes and control
+  // characters in SSIDs are escaped correctly
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
   for (int i = 0; i < count; i++) {
-    if (i > 0) json += ",";
-    // Escape quotes in SSID
-    String safe = nets[i].ssid;
-    safe.replace("\"", "\\\"");
-    safe.replace("\\", "\\\\");
-    json += "{\"ssid\":\"" + safe + "\","
-            "\"rssi\":" + String(nets[i].rssi) + ","
-            "\"enc\":" + (nets[i].enc ? "true" : "false") + "}";
+    JsonObject o = arr.add<JsonObject>();
+    o["ssid"] = nets[i].ssid;
+    o["rssi"] = nets[i].rssi;
+    o["enc"]  = nets[i].enc;
   }
-  json += "]";
+  String json;
+  serializeJson(doc, json);
 
   WiFi.scanDelete();
   return json;

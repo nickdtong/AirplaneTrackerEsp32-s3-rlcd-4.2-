@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <ArduinoJson.h>
 #include <vector>
 
 // ============================================================
@@ -24,8 +25,9 @@ struct AircraftInfo {
 
 class AirplaneAPI {
 public:
-  // Set OpenSky credentials for higher rate limits
-  void setAuth(const String& user, const String& pass);
+  // Set OpenSky API client credentials (OAuth2 client credentials flow).
+  // Create an API client on your OpenSky account page to get these.
+  void setAuth(const String& clientId, const String& clientSecret);
 
   // Fetch aircraft within radius of given coordinates
   bool fetchNearby(float lat, float lon, float radiusMiles);
@@ -36,7 +38,7 @@ public:
   bool fetchTrackedByICAO(const String icao24s[], const String labels[],
                           int count, float userLat, float userLon);
 
-  // Look up ICAO24 hex code for a registration/callsign via hexdb.io
+  // Look up ICAO24 hex code for a registration (tail number) via hexdb.io
   // Returns lowercase hex string, or empty string on failure
   String lookupICAO24(const String& registration);
 
@@ -55,8 +57,24 @@ public:
   unsigned long lastFetchTime = 0;
 
 private:
-  String authUser;
-  String authPass;
+  String clientId;
+  String clientSecret;
+
+  // OAuth2 access token cache
+  String        accessToken;
+  unsigned long tokenFetchedAt = 0;
+  unsigned long tokenTtlMs     = 0;
+  bool          tokenFailed    = false;
+  unsigned long tokenFailedAt  = 0;
+
+  // Set when OpenSky answers 429 (out of API credits)
+  bool          rateLimited      = false;
+  unsigned long rateLimitedAt    = 0;
+  unsigned long rateLimitWaitMs  = 0;
+
+  String getAccessToken();
+  bool fetchStates(const String& url, uint32_t timeoutMs, JsonDocument& doc);
+  bool parseState(JsonArray state, float userLat, float userLon, AircraftInfo& info);
 
   float haversineDistance(float lat1, float lon1, float lat2, float lon2);
   String compassDirection(float lat1, float lon1, float lat2, float lon2);

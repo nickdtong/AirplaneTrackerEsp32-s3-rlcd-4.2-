@@ -57,20 +57,32 @@ static AppState appState = STATE_INIT;
 static DisplayMode displayMode = MODE_NEARBY;
 static unsigned long stateTimer  = 0;
 static unsigned long pollTimer   = 0;
+static bool pollNow = true;  // Poll on the next loop instead of waiting for the interval
 static String locationName = "Unknown";
 
 // Button debounce
 static unsigned long lastKeyPress  = 0;
 static unsigned long lastBootPress = 0;
+static bool keyWasDown  = false;
+static bool bootWasDown = false;
 static const unsigned long BUTTON_DEBOUNCE_MS = 300;
+
+// WiFi recovery
+static bool wifiLost = false;
+static unsigned long wifiLostAt = 0;
+static unsigned long lastWiFiRetry = 0;
+static const unsigned long WIFI_RETRY_MS       = 30UL * 1000;       // Reconnect attempt interval
+static const unsigned long WIFI_GIVE_UP_MS     = 10UL * 60 * 1000;  // Then fall back to setup portal
+static const unsigned long SETUP_WIFI_RETRY_MS = 60UL * 1000;       // Saved-network retry while in setup
 
 // ============================================================
 // Landing Detection
 // ============================================================
 // Tracks on_ground state of tracked flights between polls.
 // When a flight transitions airborne -> on_ground, trigger alert.
+// Keyed by ICAO24: the callsign can change or disappear after landing.
 struct FlightState {
-  String callsign;
+  String icao24;
   bool   wasOnGround;
 };
 static FlightState prevFlightStates[20];
@@ -82,7 +94,7 @@ static void checkForLandings(const std::vector<AircraftInfo>& current) {
 
     // Check if this flight was previously airborne
     for (int j = 0; j < prevFlightCount; j++) {
-      if (prevFlightStates[j].callsign == plane.callsign) {
+      if (prevFlightStates[j].icao24 == plane.icao24) {
         if (!prevFlightStates[j].wasOnGround) {
           // Transition: airborne -> on ground = LANDED!
           Serial.printf("[LANDING] %s has landed!\n", plane.callsign.c_str());
@@ -96,7 +108,7 @@ static void checkForLandings(const std::vector<AircraftInfo>& current) {
   // Update previous states for next poll
   prevFlightCount = min((int)current.size(), 20);
   for (int i = 0; i < prevFlightCount; i++) {
-    prevFlightStates[i].callsign = current[i].callsign;
+    prevFlightStates[i].icao24 = current[i].icao24;
     prevFlightStates[i].wasOnGround = current[i].on_ground;
   }
 }
@@ -137,6 +149,7 @@ static void onWiFiCredentials(const String& ssid, const String& pass, const Stri
 // ============================================================
 static void startWiFiSetup() {
   appState = STATE_WIFI_SETUP;
+  lastWiFiRetry = millis();
 
   gPortal.onCredentials(onWiFiCredentials);
   gPortal.startAP();
@@ -202,6 +215,13 @@ static void determineLocation() {
       Serial.printf("[App] Geocoded address: %.4f, %.4f\n", lat, lon);
       return;
     }
+    if (gConfig.config.location_set) {
+      // Keep the coordinates saved from an earlier geocode rather than
+      // overwriting them with a much less precise IP-based location.
+      Serial.println("[App] Geocoding failed, using saved coordinates");
+      locationName = gConfig.config.address;
+      return;
+    }
     Serial.println("[App] Geocoding failed, falling back to IP geolocation");
   }
 
@@ -226,24 +246,24 @@ static void enterMainMode() {
   appState = STATE_RUNNING;
 
   // Set API auth from saved config
-  gAirplanes.setAuth(gConfig.config.opensky_user, gConfig.config.opensky_pass);
+  gAirplanes.setAuth(gConfig.config.opensky_client_id, gConfig.config.opensky_client_secret);
 
   // Start web dashboard
   gDashboard.begin();
   gDashboard.currentModeName = (displayMode == MODE_TRACKED) ? "Tracked" : "Nearby";
 
   if (Lvgl_lock(-1)) {
+    gUI.setPollInterval(gConfig.config.poll_interval_sec);
     gUI.showMainScreen();
     gUI.updateLocation(locationName);
     gUI.updateBattery(gBattery.getPercent());
     gUI.updateStatus("Scanning...");
     gUI.setMode(displayMode == MODE_TRACKED);
-    gUI.setPollInterval(gConfig.config.poll_interval_sec);
     Lvgl_unlock();
   }
 
   // First poll immediately
-  pollTimer = 0;
+  pollNow = true;
 
   Serial.printf("[App] Main mode. Poll every %ds. Dashboard: http://%s.local/\n",
     gConfig.config.poll_interval_sec, gDashboard.getHostname().c_str());
@@ -270,34 +290,36 @@ static void toggleMode() {
   }
 
   // Force immediate poll
-  pollTimer = 0;
+  pollNow = true;
 }
 
 // ============================================================
 // Check Buttons
 // ============================================================
-static void checkButtons() {
-  unsigned long now = millis();
+// True once per press (on the HIGH -> LOW edge), so holding a button
+// down doesn't keep re-triggering it.
+static bool buttonPressed(int pin, bool& wasDown, unsigned long& lastPress) {
+  bool down = digitalRead(pin) == LOW;
+  bool pressed = down && !wasDown && millis() - lastPress > BUTTON_DEBOUNCE_MS;
+  if (pressed) lastPress = millis();
+  wasDown = down;
+  return pressed;
+}
 
+static void checkButtons() {
   // KEY button (GPIO18) = mode toggle
-  if (digitalRead(KEY_BUTTON_PIN) == LOW) {
-    if (now - lastKeyPress > BUTTON_DEBOUNCE_MS) {
-      lastKeyPress = now;
-      toggleMode();
-    }
+  if (buttonPressed(KEY_BUTTON_PIN, keyWasDown, lastKeyPress)) {
+    toggleMode();
   }
 
   // BOOT button (GPIO0) = manual refresh
-  if (digitalRead(BOOT_BUTTON_PIN) == LOW) {
-    if (now - lastBootPress > BUTTON_DEBOUNCE_MS) {
-      lastBootPress = now;
-      Serial.println("[App] Manual refresh (BOOT button)");
-      pollTimer = 0;  // Force immediate poll
+  if (buttonPressed(BOOT_BUTTON_PIN, bootWasDown, lastBootPress)) {
+    Serial.println("[App] Manual refresh (BOOT button)");
+    pollNow = true;
 
-      if (Lvgl_lock(100)) {
-        gUI.updateStatus("Refreshing...");
-        Lvgl_unlock();
-      }
+    if (Lvgl_lock(100)) {
+      gUI.updateStatus("Refreshing...");
+      Lvgl_unlock();
     }
   }
 }
@@ -305,21 +327,27 @@ static void checkButtons() {
 // ============================================================
 // Poll for Aircraft
 // ============================================================
-static void pollAircraft() {
-  if (!gConfig.config.location_set) return;
+// Push poll results to the display. planes == nullptr keeps the current list.
+static void showPollResult(const std::vector<AircraftInfo>* planes, const String& status) {
+  gBattery.update();
+  if (Lvgl_lock(100)) {
+    if (planes) gUI.updateAircraft(*planes);
+    gUI.updateStatus(status);
+    gUI.updateBattery(gBattery.getPercent());
+    Lvgl_unlock();
+  }
+}
 
-  bool ok = false;
+static void pollAircraft() {
+  if (!gConfig.config.location_set) {
+    showPollResult(nullptr, "No location: set address");
+    return;
+  }
 
   if (displayMode == MODE_TRACKED) {
     if (gConfig.config.tracked_count == 0) {
-      if (Lvgl_lock(100)) {
-        gAirplanes.trackedAircraft.clear();
-        gUI.updateAircraft(gAirplanes.trackedAircraft);
-        gUI.updateStatus("No flights tracked");
-        gBattery.update();
-        gUI.updateBattery(gBattery.getPercent());
-        Lvgl_unlock();
-      }
+      gAirplanes.trackedAircraft.clear();
+      showPollResult(&gAirplanes.trackedAircraft, "No flights tracked");
       return;
     }
 
@@ -334,70 +362,105 @@ static void pollAircraft() {
     if (resolved == 0) {
       // No hex codes resolved yet — can't query OpenSky by ICAO24
       Serial.println("[App] No ICAO24 codes resolved, skipping poll");
-      if (Lvgl_lock(100)) {
-        gAirplanes.trackedAircraft.clear();
-        gUI.updateAircraft(gAirplanes.trackedAircraft);
-        gUI.updateStatus("Resolving ICAO24...");
-        gBattery.update();
-        gUI.updateBattery(gBattery.getPercent());
-        Lvgl_unlock();
-      }
+      gAirplanes.trackedAircraft.clear();
+      showPollResult(&gAirplanes.trackedAircraft, "No ICAO24 resolved");
       return;
     }
 
-    ok = gAirplanes.fetchTrackedByICAO(
+    bool ok = gAirplanes.fetchTrackedByICAO(
       gConfig.config.tracked_icao24,
       gConfig.config.tracked_flights,
       gConfig.config.tracked_count,
       gConfig.config.latitude,
       gConfig.config.longitude);
 
-    if (Lvgl_lock(100)) {
-      if (ok) {
-        gUI.updateAircraft(gAirplanes.trackedAircraft);
-
-        char statusBuf[64];
-        snprintf(statusBuf, sizeof(statusBuf), "%d/%d found (%d resolved)",
-          (int)gAirplanes.trackedAircraft.size(),
-          gConfig.config.tracked_count, resolved);
-        gUI.updateStatus(statusBuf);
-
-        // Check for landings and beep if detected
-        checkForLandings(gAirplanes.trackedAircraft);
+    if (ok) {
+      char statusBuf[64];
+      int found = (int)gAirplanes.trackedAircraft.size();
+      int count = gConfig.config.tracked_count;
+      if (resolved == count) {
+        snprintf(statusBuf, sizeof(statusBuf), "%d/%d found", found, count);
       } else {
-        gUI.updateStatus(("Err: " + gAirplanes.lastError).c_str());
+        snprintf(statusBuf, sizeof(statusBuf), "%d/%d found, %d unknown", found, count, count - resolved);
       }
+      showPollResult(&gAirplanes.trackedAircraft, statusBuf);
 
-      gBattery.update();
-      gUI.updateBattery(gBattery.getPercent());
-      Lvgl_unlock();
+      // Check for landings and beep if detected. Done after the display
+      // update and outside the LVGL lock: the alert blocks for ~1s.
+      checkForLandings(gAirplanes.trackedAircraft);
+    } else {
+      showPollResult(nullptr, "Err: " + gAirplanes.lastError);
     }
 
   } else {
     Serial.println("[App] Polling nearby aircraft...");
-    ok = gAirplanes.fetchNearby(
+    bool ok = gAirplanes.fetchNearby(
       gConfig.config.latitude,
       gConfig.config.longitude,
       gConfig.config.radius_miles);
 
-    if (Lvgl_lock(100)) {
-      if (ok) {
-        gUI.updateAircraft(gAirplanes.aircraft);
-
-        char statusBuf[64];
-        unsigned long ago = (millis() - gAirplanes.lastFetchTime) / 1000;
-        snprintf(statusBuf, sizeof(statusBuf), "%d planes | %lus ago",
-          (int)gAirplanes.aircraft.size(), ago);
-        gUI.updateStatus(statusBuf);
-      } else {
-        gUI.updateStatus(("Err: " + gAirplanes.lastError).c_str());
-      }
-
-      gBattery.update();
-      gUI.updateBattery(gBattery.getPercent());
-      Lvgl_unlock();
+    if (ok) {
+      char statusBuf[64];
+      snprintf(statusBuf, sizeof(statusBuf), "%d planes", (int)gAirplanes.aircraft.size());
+      showPollResult(&gAirplanes.aircraft, statusBuf);
+    } else {
+      showPollResult(nullptr, "Err: " + gAirplanes.lastError);
     }
   }
+}
+
+// ============================================================
+// WiFi Recovery
+// ============================================================
+// Returns true while WiFi is down. Keeps retrying in the background and
+// only falls back to the setup portal after a long outage, so a router
+// reboot doesn't leave the device stuck in setup mode.
+static bool handleWiFiLoss() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (wifiLost) {
+      wifiLost = false;
+      Serial.println("[App] WiFi reconnected");
+      pollNow = true;
+    }
+    return false;
+  }
+
+  unsigned long now = millis();
+  if (!wifiLost) {
+    wifiLost = true;
+    wifiLostAt = lastWiFiRetry = now;
+    Serial.println("[App] WiFi disconnected! Reconnecting in background...");
+    if (Lvgl_lock(100)) {
+      gUI.updateStatus("WiFi lost, retrying");
+      Lvgl_unlock();
+    }
+    WiFi.reconnect();
+  } else if (now - wifiLostAt >= WIFI_GIVE_UP_MS) {
+    Serial.println("[App] WiFi still down, entering setup");
+    wifiLost = false;
+    gDashboard.end();  // Frees port 80 for the setup portal
+    startWiFiSetup();
+  } else if (now - lastWiFiRetry >= WIFI_RETRY_MS) {
+    lastWiFiRetry = now;
+    WiFi.reconnect();
+  }
+  return true;
+}
+
+// While the setup portal is up, keep retrying the saved network so the
+// device recovers on its own once the router is back. Only retry while
+// no phone is connected to the portal: joining a network can switch the
+// radio channel and drop the phone that's using the setup page.
+static bool savedWiFiReconnected() {
+  if (gConfig.config.wifi_ssid.isEmpty()) return false;
+  if (WiFi.status() == WL_CONNECTED) return true;
+
+  if (WiFi.softAPgetStationNum() == 0 && millis() - lastWiFiRetry >= SETUP_WIFI_RETRY_MS) {
+    lastWiFiRetry = millis();
+    Serial.println("[App] Retrying saved WiFi network...");
+    WiFi.begin(gConfig.config.wifi_ssid.c_str(), gConfig.config.wifi_pass.c_str());
+  }
+  return false;
 }
 
 // ============================================================
@@ -432,8 +495,8 @@ void setup() {
     gConfig.config.location_set ? "saved" : "not set",
     gConfig.config.poll_interval_sec);
 
-  if (!gConfig.config.opensky_user.isEmpty()) {
-    Serial.printf("[Init] OpenSky auth: user=%s\n", gConfig.config.opensky_user.c_str());
+  if (!gConfig.config.opensky_client_id.isEmpty()) {
+    Serial.printf("[Init] OpenSky API client: %s\n", gConfig.config.opensky_client_id.c_str());
   }
 
   // Initialize battery monitor
@@ -463,7 +526,7 @@ void loop() {
     case STATE_WIFI_SETUP:
       gPortal.handleClient();
 
-      if (gPortal.getState() == PORTAL_CONNECTED) {
+      if (gPortal.getState() == PORTAL_CONNECTED || savedWiFiReconnected()) {
         appState = STATE_WIFI_CONNECTED;
         stateTimer = millis();
 
@@ -488,6 +551,9 @@ void loop() {
       break;
 
     case STATE_RUNNING: {
+      // Wait out WiFi outages without polling
+      if (handleWiFiLoss()) break;
+
       // Handle web dashboard
       gDashboard.handleClient();
 
@@ -497,39 +563,31 @@ void loop() {
       // Check if dashboard requested a refresh
       if (gDashboard.refreshRequested) {
         gDashboard.refreshRequested = false;
-        pollTimer = 0;  // Force immediate poll
+        pollNow = true;
         Serial.println("[App] Dashboard refresh requested");
+      }
+
+      // Apply settings changed from the dashboard
+      if (gDashboard.settingsChanged) {
+        gDashboard.settingsChanged = false;
+        if (gDashboard.locationChanged) {
+          gDashboard.locationChanged = false;
+          locationName = gConfig.config.address;
+        }
+        if (Lvgl_lock(100)) {
+          gUI.updateLocation(locationName);
+          gUI.setPollInterval(gConfig.config.poll_interval_sec);
+          Lvgl_unlock();
+        }
+        pollNow = true;
       }
 
       // Poll aircraft using configurable interval
       unsigned long pollIntervalMs = (unsigned long)gConfig.config.poll_interval_sec * 1000UL;
-      if (millis() - pollTimer >= pollIntervalMs) {
+      if (pollNow || millis() - pollTimer >= pollIntervalMs) {
+        pollNow = false;
         pollTimer = millis();
         pollAircraft();
-      }
-
-      // Check WiFi connectivity
-      if (WiFi.status() != WL_CONNECTED) {
-        Serial.println("[App] WiFi disconnected! Attempting reconnect...");
-        if (Lvgl_lock(100)) {
-          gUI.updateStatus("WiFi lost! Reconnecting...");
-          Lvgl_unlock();
-        }
-        WiFi.reconnect();
-        int retries = 0;
-        while (WiFi.status() != WL_CONNECTED && retries < 20) {
-          delay(500);
-          retries++;
-        }
-        if (WiFi.status() != WL_CONNECTED) {
-          Serial.println("[App] Reconnect failed, entering setup");
-          startWiFiSetup();
-        } else {
-          if (Lvgl_lock(100)) {
-            gUI.updateStatus("Reconnected");
-            Lvgl_unlock();
-          }
-        }
       }
       break;
     }
